@@ -46,7 +46,7 @@ button.sm{padding:2px 8px;font-size:12px;background:#888;margin-left:6px}
 <div id="status" style="background:#fff;border:1px solid #ddd;border-radius:8px;padding:6px 10px;font-size:13px;margin-bottom:10px"></div>
 <div id="log"></div>
 <textarea id="inp" rows="3" placeholder="Gõ tiếng Việt (→ Nhật) hoặc dán tiếng Nhật (→ Việt)"></textarea>
-<div id="bar"><button id="go">Dịch</button><button id="micJa" style="background:#c33">🎤 Khách nói (Nhật)</button><button id="micVi" style="background:#36c">🎤 Tôi nói (Việt)</button><button id="clr" style="background:#888">Xoá hội thoại</button></div>
+<div id="bar"><button id="go">Dịch</button><button id="micJa" style="background:#c33">🎧 Nghe khách: TẮT</button><button id="micVi" style="background:#36c">🎤 Tôi nói</button><button id="clr" style="background:#888">Xoá hội thoại</button></div>
 <div id="interim" style="color:#888;font-size:14px;margin-top:6px;min-height:20px"></div>
 
 <script>
@@ -200,45 +200,73 @@ setInterval(showStatus, 30e3); // cập nhật khi hết thời gian nghỉ / qu
 checkKeys();
 $('go').onclick = () => go();
 
-// Đọc tiếng Nhật cho khách nghe (giọng có sẵn của Windows/Chrome)
-function speak(text) {
-  const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP'; u.rate = 0.95;
-  const v = speechSynthesis.getVoices().find(v => v.lang === 'ja-JP'); if (v) u.voice = v;
-  speechSynthesis.cancel(); speechSynthesis.speak(u);
-}
-
-// Nghe qua micro (Web Speech API của Chrome/Edge, miễn phí). Bấm lần nữa = nói xong.
+// ===== Giọng nói =====
+// Chế độ: nghe khách (tiếng Nhật) bật liên tục, dịch ngay từng câu.
+// Bấm "Tôi nói" → tạm dừng nghe khách, thu tiếng Việt; bấm lần nữa → dịch sang tiếng Nhật, đọc to, rồi tự nghe khách lại.
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-const LABEL = { 'ja-JP': ['micJa', '🎤 Khách nói (Nhật)'], 'vi-VN': ['micVi', '🎤 Tôi nói (Việt)'] };
-let rec = null, curLang = null, sess = null;
-function stopMic() {
-  if (!curLang) return;
-  const lang = curLang; curLang = null; rec.stop();
-  $(LABEL[lang][0]).textContent = LABEL[lang][1]; $('interim').textContent = '';
-}
-function toggleMic(lang) {
-  if (!SR) return alert('Trình duyệt không hỗ trợ nhận giọng nói. Hãy mở file bằng Chrome hoặc Edge.');
-  speechSynthesis.speak(new SpeechSynthesisUtterance('')); // iPhone: mở khoá giọng đọc bằng thao tác bấm
-  const was = curLang;
-  if (was) { const old = sess; stopMic(); setTimeout(() => { const t = old.buf.trim(); if (t) go(t); }, 400); } // ponytail: chờ kết quả cuối rồi dịch cả lượt nói 1 lần
-  if (was === lang) return;
-  speechSynthesis.cancel(); curLang = lang; const my = sess = { buf: '' };
-  $(LABEL[lang][0]).textContent = '⏹ Nói xong';
-  rec = new SR(); rec.lang = lang; rec.continuous = true; rec.interimResults = true;
-  rec.onresult = e => {
+let rec = null, jaOn = false, viSess = null, speaking = false;
+
+function startRec(lang, onFinal, prefix) {
+  stopRec();
+  const r = rec = new SR(); r.lang = lang; r.continuous = true; r.interimResults = true;
+  r.onresult = e => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const t = e.results[i][0].transcript;
-      if (e.results[i].isFinal) my.buf += t + ' '; else interim += t;
+      if (e.results[i].isFinal) onFinal(t); else interim += t;
     }
-    if (curLang === lang && sess === my) $('interim').textContent = '🎧 ' + my.buf + interim;
+    if (rec === r) $('interim').textContent = prefix + (interim || '…');
   };
-  rec.onerror = e => { if (e.error === 'not-allowed') { stopMic(); alert('Chưa cho phép micro'); } };
-  const r = rec; r.onend = () => { if (sess === my && curLang === lang) r.start(); }; // Chrome tự ngắt khi im lặng → bật lại
-  rec.start(); $('interim').textContent = '🎧 đang nghe...';
+  r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói'); } };
+  r.onend = () => { if (rec === r) try { r.start(); } catch {} }; // trình duyệt tự ngắt khi im lặng → bật lại
+  try { r.start(); } catch {}
+  $('interim').textContent = prefix + '…';
 }
-$('micJa').onclick = () => toggleMic('ja-JP');
-$('micVi').onclick = () => toggleMic('vi-VN');
+function stopRec() { if (rec) { const r = rec; rec = null; try { r.stop(); } catch {} } $('interim').textContent = ''; }
+
+function resumeJa() { // nghe khách lại nếu đang bật và không bận
+  if (jaOn && !speaking && !viSess) startRec('ja-JP', t => { if (t.trim()) go(t); }, '🎧 Khách: ');
+  ui();
+}
+function ui() {
+  $('micJa').textContent = jaOn ? (viSess || speaking ? '🎧 Nghe khách: tạm dừng' : '🎧 Nghe khách: BẬT') : '🎧 Nghe khách: TẮT';
+  $('micJa').style.background = jaOn ? '#2a6' : '#c33';
+  $('micVi').textContent = viSess ? '⏹ Nói xong → dịch' : '🎤 Tôi nói';
+  $('micVi').style.background = viSess ? '#e80' : '#36c';
+}
+
+// Đọc tiếng Nhật cho khách nghe; trong lúc đọc tắt micro để không tự nghe lại chính nó
+function speak(text) {
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP'; u.rate = 0.95;
+  const v = speechSynthesis.getVoices().find(v => v.lang === 'ja-JP'); if (v) u.voice = v;
+  speaking = true; if (!viSess) stopRec(); ui();
+  u.onend = u.onerror = () => { speaking = false; resumeJa(); };
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+
+function needSR() { if (!SR) { alert('Trình duyệt không hỗ trợ nhận giọng nói. Máy tính: dùng Chrome/Edge. iPhone: dùng Safari.'); return false; } return true; }
+$('micJa').onclick = () => {
+  if (!needSR()) return;
+  speechSynthesis.speak(new SpeechSynthesisUtterance('')); // iPhone: mở khoá giọng đọc bằng thao tác bấm
+  jaOn = !jaOn;
+  if (jaOn) resumeJa(); else { if (!viSess) stopRec(); ui(); }
+};
+$('micVi').onclick = () => {
+  if (!needSR()) return;
+  speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+  if (!viSess) { // bắt đầu nói
+    speechSynthesis.cancel(); speaking = false;
+    const s = viSess = { buf: '' };
+    startRec('vi-VN', t => { s.buf += t + ' '; }, '🎤 Tôi: ');
+    ui();
+  } else { // nói xong → dịch
+    const s = viSess; viSess = null; stopRec(); ui();
+    setTimeout(() => { // chờ trình duyệt trả nốt câu cuối
+      const t = s.buf.trim();
+      (t ? go(t) : Promise.resolve()).then(resumeJa);
+    }, 500);
+  }
+};
 $('inp').onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) go(); };
 $('clr').onclick = () => { history = []; $('log').innerHTML = ''; };
 </script>
