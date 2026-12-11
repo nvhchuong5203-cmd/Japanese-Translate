@@ -48,6 +48,7 @@ button.sm{padding:2px 8px;font-size:12px;background:#888;margin-left:6px}
 <textarea id="inp" rows="3" placeholder="Gõ tiếng Việt (→ Nhật) hoặc dán tiếng Nhật (→ Việt)"></textarea>
 <div id="bar"><button id="go">Dịch</button><button id="micJa" style="background:#c33">🎧 Nghe khách: TẮT</button><button id="micVi" style="background:#36c">🎤 Tôi nói</button><button id="clr" style="background:#888">Xoá hội thoại</button></div>
 <div id="interim" style="color:#888;font-size:14px;margin-top:6px;min-height:20px"></div>
+<div id="dbg" style="color:#aaa;font-size:11px;margin-top:2px"></div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -204,6 +205,15 @@ $('go').onclick = () => go();
 // Chế độ: nghe khách (tiếng Nhật) bật liên tục, dịch ngay từng câu.
 // Bấm "Tôi nói" → tạm dừng nghe khách, thu tiếng Việt; bấm lần nữa → dịch sang tiếng Nhật, đọc to, rồi tự nghe khách lại.
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+function dbg(m) { $('dbg').textContent = 'mic: ' + m + ' (' + new Date().toLocaleTimeString() + ')'; }
+// iPhone: giọng đọc phải được "mở khoá" bằng một lần bấm. Chỉ làm 1 lần và chờ xong rồi mới bật micro,
+// vì trên iPhone đang phát âm thanh thì micro không thu được.
+let ttsUnlocked = false;
+function unlockTTS() {
+  if (ttsUnlocked) return Promise.resolve();
+  ttsUnlocked = true;
+  return new Promise(res => { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; u.onend = u.onerror = res; speechSynthesis.speak(u); setTimeout(res, 800); });
+}
 let rec = null, jaOn = false, viSess = null, speaking = false;
 
 function startRec(lang, onFinal, prefix, autoMs) {
@@ -228,8 +238,11 @@ function startRec(lang, onFinal, prefix, autoMs) {
   r.onerror = e => {
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói. Vào Cài đặt iPhone → Safari → Micro, và Cài đặt → Quyền riêng tư → Nhận dạng giọng nói.'); }
     else if (e.error !== 'no-speech' && e.error !== 'aborted' && rec === r) $('interim').textContent = '⚠ Lỗi nhận giọng nói: ' + e.error;
+    dbg(lang + ': lỗi ' + e.error);
   };
-  r.onend = () => { if (rec === r) try { r.start(); } catch {} }; // trình duyệt tự ngắt khi im lặng → bật lại
+  const lg = m => { if (rec === r || m.startsWith('lỗi')) dbg(lang + ': ' + m); };
+  r.onstart = () => lg('đã bật'); r.onaudiostart = () => lg('🎙 micro đang thu'); r.onspeechstart = () => lg('🗣 nghe thấy tiếng nói');
+  r.onend = () => { lg('ngắt → bật lại'); if (rec === r) setTimeout(() => { if (rec === r) try { r.start(); } catch (e) { dbg('không bật lại được: ' + e.message); } }, 250); }; // trình duyệt tự ngắt khi im lặng → bật lại
   try { r.start(); } catch (e) { $('interim').textContent = '⚠ Không bật được micro: ' + e.message; return; }
   $('interim').textContent = prefix + '…';
 }
@@ -251,23 +264,25 @@ function speak(text) {
   const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP'; u.rate = 0.95;
   const v = speechSynthesis.getVoices().find(v => v.lang === 'ja-JP'); if (v) u.voice = v;
   speaking = true; if (!viSess) stopRec(); ui();
-  u.onend = u.onerror = () => { speaking = false; resumeJa(); };
+  u.onend = u.onerror = () => { speaking = false; setTimeout(resumeJa, 400); }; // chờ iPhone chuyển loa → micro
   speechSynthesis.cancel(); speechSynthesis.speak(u);
 }
 
 function needSR() { if (!SR) { alert('Trình duyệt không hỗ trợ nhận giọng nói. Máy tính: dùng Chrome/Edge. iPhone: dùng Safari.'); return false; } return true; }
-$('micJa').onclick = () => {
+$('micJa').onclick = async () => {
   if (!needSR()) return;
-  speechSynthesis.speak(new SpeechSynthesisUtterance('')); // iPhone: mở khoá giọng đọc bằng thao tác bấm
-  jaOn = !jaOn;
-  if (jaOn) resumeJa(); else { if (!viSess) stopRec(); ui(); }
+  const unlock = unlockTTS();
+  jaOn = !jaOn; ui();
+  if (jaOn) { await unlock; resumeJa(); } else { if (!viSess) stopRec(); ui(); }
 };
-$('micVi').onclick = () => {
+$('micVi').onclick = async () => {
   if (!needSR()) return;
-  speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+  const unlock = unlockTTS();
   if (!viSess) { // bắt đầu nói
     speechSynthesis.cancel(); speaking = false;
     const s = viSess = { buf: '' };
+    stopRec(); ui(); await unlock;
+    if (viSess !== s) return;
     startRec('vi-VN', t => { s.buf += t + ' '; }, '🎤 Tôi: ');
     ui();
   } else { // nói xong → dịch
