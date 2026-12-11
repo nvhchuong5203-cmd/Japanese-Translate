@@ -206,26 +206,37 @@ $('go').onclick = () => go();
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null, jaOn = false, viSess = null, speaking = false;
 
-function startRec(lang, onFinal, prefix) {
+function startRec(lang, onFinal, prefix, autoMs) {
   stopRec();
-  const r = rec = new SR(); r.lang = lang; r.continuous = true; r.interimResults = true;
+  const r = rec = new SR(); r.lang = lang; r.continuous = true; r.interimResults = true; r.tmp = '';
+  let timer;
   r.onresult = e => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const t = e.results[i][0].transcript;
       if (e.results[i].isFinal) onFinal(t); else interim += t;
     }
+    r.tmp = interim; clearTimeout(timer);
+    // iPhone/Safari thường không bao giờ "chốt" câu → im lặng autoMs ms thì tự chốt và dịch
+    if (autoMs && interim.trim()) timer = setTimeout(() => {
+      if (rec !== r || !r.tmp.trim()) return;
+      const t = r.tmp; rec = null; try { r.abort(); } catch {}
+      onFinal(t); startRec(lang, onFinal, prefix, autoMs);
+    }, autoMs);
     if (rec === r) $('interim').textContent = prefix + (interim || '…');
   };
-  r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói'); } };
+  r.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói. Vào Cài đặt iPhone → Safari → Micro, và Cài đặt → Quyền riêng tư → Nhận dạng giọng nói.'); }
+    else if (e.error !== 'no-speech' && e.error !== 'aborted' && rec === r) $('interim').textContent = '⚠ Lỗi nhận giọng nói: ' + e.error;
+  };
   r.onend = () => { if (rec === r) try { r.start(); } catch {} }; // trình duyệt tự ngắt khi im lặng → bật lại
-  try { r.start(); } catch {}
+  try { r.start(); } catch (e) { $('interim').textContent = '⚠ Không bật được micro: ' + e.message; return; }
   $('interim').textContent = prefix + '…';
 }
-function stopRec() { if (rec) { const r = rec; rec = null; try { r.stop(); } catch {} } $('interim').textContent = ''; }
+function stopRec() { if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} } $('interim').textContent = ''; }
 
 function resumeJa() { // nghe khách lại nếu đang bật và không bận
-  if (jaOn && !speaking && !viSess) startRec('ja-JP', t => { if (t.trim()) go(t); }, '🎧 Khách: ');
+  if (jaOn && !speaking && !viSess) startRec('ja-JP', t => { if (t.trim()) go(t); }, '🎧 Khách: ', 1200);
   ui();
 }
 function ui() {
@@ -260,11 +271,10 @@ $('micVi').onclick = () => {
     startRec('vi-VN', t => { s.buf += t + ' '; }, '🎤 Tôi: ');
     ui();
   } else { // nói xong → dịch
-    const s = viSess; viSess = null; stopRec(); ui();
-    setTimeout(() => { // chờ trình duyệt trả nốt câu cuối
-      const t = s.buf.trim();
-      (t ? go(t) : Promise.resolve()).then(resumeJa);
-    }, 500);
+    const s = viSess; viSess = null;
+    const t = (s.buf + (rec ? rec.tmp : '')).trim(); // gồm cả phần chưa chốt (iPhone hay không chốt)
+    stopRec(); ui();
+    (t ? go(t) : Promise.resolve()).then(resumeJa);
   }
 };
 $('inp').onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) go(); };
