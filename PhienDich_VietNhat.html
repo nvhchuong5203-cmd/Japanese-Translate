@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Phiên dịch">
+<title>Phiên dịch Việt ⇄ Nhật</title>
+<style>
+body{font-family:system-ui,"Yu Gothic UI","Segoe UI",sans-serif;max-width:820px;margin:0 auto;padding:12px;background:#f5f6f8;color:#222}
+h1{font-size:18px;margin:4px 0 10px}
+details{background:#fff;border:1px solid #ddd;border-radius:8px;padding:8px 12px;margin-bottom:10px}
+label{display:block;font-size:13px;margin-top:6px}
+input,textarea{width:100%;box-sizing:border-box;font:inherit;padding:6px;border:1px solid #ccc;border-radius:6px}
+#log{display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
+.msg{background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px}
+.src{color:#666;font-size:13px;margin-bottom:6px;white-space:pre-wrap}
+.tr{font-size:17px;white-space:pre-wrap}
+.back{color:#2a6;font-size:13px;margin-top:6px;white-space:pre-wrap}
+.via{color:#aaa;font-size:11px;margin-top:4px}
+.note{color:#b60;font-size:13px;margin-top:4px;white-space:pre-wrap}
+.ja{border-left:4px solid #c33}.vi{border-left:4px solid #36c}
+button{font:inherit;padding:6px 14px;border:0;border-radius:6px;background:#36c;color:#fff;cursor:pointer}
+button.sm{padding:2px 8px;font-size:12px;background:#888;margin-left:6px}
+#bar{display:flex;gap:8px;margin-top:6px}
+</style>
+</head>
+<body>
+<h1>Phiên dịch Việt ⇄ Nhật <small style="font-weight:normal;color:#888">(tự nhận ngôn ngữ · Ctrl+Enter để gửi)</small></h1>
+
+<details id="cfg">
+<summary>Cài đặt</summary>
+<label>Gemini API key — mỗi dòng 1 key (lấy miễn phí tại aistudio.google.com → Create API key)</label>
+<textarea id="keys" rows="3" style="font-family:monospace;-webkit-text-security:disc" spellcheck="false"></textarea>
+<button id="chk" class="sm" style="margin:6px 0 0;background:#36c">Kiểm tra key</button>
+<div id="keyStatus" style="font-size:13px;margin-top:6px"></div>
+<label>Model (để "auto" là app tự tìm các model Flash-Lite miễn phí; hết lượt thì sang model sau, cuối cùng dùng Google Translate)</label>
+<input id="model" value="auto">
+<label>Thuật ngữ cố định (mỗi dòng: tiếng Nhật = tiếng Việt)</label>
+<textarea id="gloss" rows="5">型枠 = ván khuôn
+図面 = bản vẽ
+納期 = hạn giao
+プレキャスト = bê tông đúc sẵn</textarea>
+</details>
+
+<div id="status" style="background:#fff;border:1px solid #ddd;border-radius:8px;padding:6px 10px;font-size:13px;margin-bottom:10px"></div>
+<div id="log"></div>
+<textarea id="inp" rows="3" placeholder="Gõ tiếng Việt (→ Nhật) hoặc dán tiếng Nhật (→ Việt)"></textarea>
+<div id="bar"><button id="go">Dịch</button><button id="micJa" style="background:#c33">🎤 Khách nói (Nhật)</button><button id="micVi" style="background:#36c">🎤 Tôi nói (Việt)</button><button id="clr" style="background:#888">Xoá hội thoại</button></div>
+<div id="interim" style="color:#888;font-size:14px;margin-top:6px;min-height:20px"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = { get(k){ try{return localStorage.getItem(k)}catch{return null} }, set(k,v){ try{localStorage.setItem(k,v)}catch{} } };
+for (const k of ['keys','model','gloss']) { const v = store.get((k==='model'?'pd3_':'pd_')+k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set((k==='model'?'pd3_':'pd_')+k, $(k).value)); }
+if (!$('keys').value && store.get('pd_key')) $('keys').value = store.get('pd_key'); // key cũ của bản trước
+if (!$('keys').value.trim()) $('cfg').open = true;
+
+let history = []; // ponytail: chỉ giữ trong phiên, 10 lượt gần nhất làm ngữ cảnh
+
+const SYS = () => `Bạn là phiên dịch viên Việt–Nhật cho một kỹ sư Việt Nam làm thiết kế ván khuôn bê tông đúc sẵn, đang trao đổi trực tiếp với khách hàng Nhật.
+- Nếu đầu vào là tiếng Việt: dịch sang tiếng Nhật thương mại lịch sự (丁寧語/謙譲語 phù hợp khi nói với khách hàng), tự nhiên như người Nhật nói/viết, không dịch từng chữ. "back" = dịch ngược bản tiếng Nhật đó sang tiếng Việt sát nghĩa để người dùng kiểm tra.
+- Nếu đầu vào là tiếng Nhật: dịch sang tiếng Việt tự nhiên. "note" = giải thích ngắn nếu câu có ý ngầm (từ chối khéo, không hài lòng, gấp...), để trống nếu không có. "back" để trống.
+- Dùng ngữ cảnh các lượt trước để giữ mạch hội thoại.
+- Đầu vào thường là văn bản nhận dạng giọng nói nên có thể sai từ đồng âm, thiếu dấu câu: hãy suy ra ý đúng theo ngữ cảnh rồi mới dịch.
+- Bản tiếng Nhật sẽ được đọc to cho khách nghe: viết câu nói tự nhiên, ngắn gọn, không dùng ký hiệu hay ngoặc.
+- Thuật ngữ bắt buộc:
+${$('gloss').value}
+Trả về JSON: {"to":"ja" hoặc "vi","translation":"...","back":"...","note":"..."}`;
+
+function render(src, r) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + (r.to === 'ja' ? 'ja' : 'vi');
+  d.innerHTML = `<div class="src"></div><div class="tr"></div>${r.back?'<div class="back"></div>':''}${r.note?'<div class="note"></div>':''}`;
+  d.querySelector('.src').textContent = src;
+  d.querySelector('.tr').textContent = r.translation;
+  if (r.back) d.querySelector('.back').textContent = '↩ ' + r.back;
+  if (r.note) d.querySelector('.note').textContent = '⚠ ' + r.note;
+  if (r.via) { const v = document.createElement('div'); v.className = 'via'; v.textContent = 'dịch bởi: ' + r.via; d.append(v); }
+  const b = document.createElement('button'); b.className = 'sm'; b.textContent = 'Copy';
+  b.onclick = () => navigator.clipboard.writeText(r.translation);
+  d.querySelector('.src').append(b);
+  if (r.to === 'ja') {
+    const s = document.createElement('button'); s.className = 'sm'; s.textContent = '🔊 Đọc lại';
+    s.onclick = () => speak(r.translation); d.querySelector('.src').append(s);
+    speak(r.translation);
+  }
+  $('log').append(d); d.scrollIntoView({behavior:'smooth'});
+}
+
+let busy = Promise.resolve(); // ponytail: xếp hàng, dịch lần lượt từng câu nghe được
+function go(fromMic) { busy = busy.then(() => translate(fromMic)); return busy; }
+
+const API = 'https://generativelanguage.googleapis.com/v1beta/models';
+async function gemini(model, key, contents) {
+  const res = await fetch(`${API}/${model}:generateContent`, {
+    method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':key},
+    body: JSON.stringify({ systemInstruction:{parts:[{text:SYS()}]}, contents, generationConfig:{responseMimeType:'application/json'} })
+  });
+  const j = await res.json();
+  if (!res.ok) { const e = new Error(j.error?.message || res.status); e.status = res.status; e.daily = JSON.stringify(j.error || '').includes('PerDay'); throw e; }
+  return j.candidates[0].content.parts.map(p => p.text).join('');
+}
+
+// Dự phòng không giới hạn: Google Translate (không kính ngữ chuẩn bằng Gemini, không ghi chú ý ngầm)
+async function gtx(text, tl) {
+  const res = await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&dt=t&tl=' + tl + '&q=' + encodeURIComponent(text));
+  return (await res.json())[0].map(x => x[0]).join('');
+}
+
+// ===== Quản lý nhiều key =====
+// Lượt miễn phí của Google đặt lại lúc 0h giờ Thái Bình Dương (~14–15h giờ VN)
+const ptDay = () => new Date().toLocaleDateString('en-CA', {timeZone:'America/Los_Angeles'});
+const tail = k => '…' + k.slice(-4);
+let K = []; // [{key, status:'checking'|'ok'|'bad', msg, models:[]}]
+let usage = (() => { try { return JSON.parse(store.get('pd_usage')) } catch { return null } })();
+function freshUsage() { if (!usage || usage.day !== ptDay()) usage = { day: ptDay(), n: {}, ex: {} }; }
+const saveUsage = () => store.set('pd_usage', JSON.stringify(usage));
+const blocked = (k, m) => (usage.ex[tail(k.key) + '|' + m] || 0) > Date.now();
+
+async function checkKeys() {
+  freshUsage();
+  const keys = [...new Set($('keys').value.split(/\s+/).map(s => s.trim()).filter(Boolean))];
+  K = keys.map(key => ({ key, status:'checking', msg:'đang kiểm tra...', models:[] }));
+  showStatus();
+  const manual = $('model').value.trim();
+  await Promise.all(K.map(async k => {
+    try {
+      const res = await fetch(API + '?pageSize=200', { headers:{'x-goog-api-key':k.key} });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error?.message || ('HTTP ' + res.status));
+      const all = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
+      k.models = manual && manual !== 'auto'
+        ? manual.split(',').map(s => s.trim()).filter(Boolean)
+        : all.filter(n => /flash-lite/.test(n) && !/preview|exp|tts|image|audio|live/.test(n)).sort((a, b) => b.localeCompare(a, undefined, {numeric:true})); // Flash-Lite = nhiều lượt miễn phí, mới nhất trước
+      if (!k.models.length) throw new Error('key đúng nhưng không tìm thấy model Flash-Lite nào');
+      k.status = 'ok'; k.msg = '';
+    } catch (e) { k.status = 'bad'; k.msg = e.message === 'Failed to fetch' ? 'không kết nối được (mất mạng?)' : e.message; }
+  }));
+  showStatus();
+}
+
+function current() {
+  for (const [i, k] of K.entries()) if (k.status === 'ok') for (const m of k.models) if (!blocked(k, m)) return { i, k, m };
+  return null;
+}
+
+function showStatus() {
+  freshUsage();
+  const esc = t => String(t).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  $('keyStatus').innerHTML = K.length ? K.map((k, i) => {
+    const head = `<b>Key ${i + 1}</b> (${tail(k.key)})`;
+    if (k.status === 'checking') return `⏳ ${head}: đang kiểm tra...`;
+    if (k.status === 'bad') return `❌ ${head}: <span style="color:#c33">${esc(k.msg)}</span>`;
+    const ms = k.models.map(m => blocked(k, m) ? `<s>${m}</s> ⛔` : m).join(', ');
+    return `✅ ${head}: đã nhận · ${usage.n[tail(k.key)] || 0} lượt hôm nay · model: ${ms}`;
+  }).join('<br>') : 'Chưa nhập key — app sẽ dùng Google Translate.';
+  const c = current();
+  $('status').innerHTML = K.some(k => k.status === 'checking') ? '⏳ Đang kiểm tra key...'
+    : c ? `🟢 Đang dùng: <b>Key ${c.i + 1}</b> (${tail(c.k.key)}) · <b>${c.m}</b> · ${usage.n[tail(c.k.key)] || 0} lượt hôm nay`
+    : K.some(k => k.status === 'ok') ? '🟡 Tất cả key đã hết lượt hôm nay → đang dùng Google Translate (đặt lại lúc ~14–15h giờ VN)'
+    : '⚪ Chưa có key dùng được → đang dùng Google Translate';
+}
+
+async function translate(fromMic) {
+  const text = (typeof fromMic === 'string' ? fromMic : $('inp').value).trim();
+  if (!text) return;
+  freshUsage();
+  $('go').disabled = true; $('go').textContent = 'Đang dịch...';
+  const contents = [...history.slice(-20), { role:'user', parts:[{text}] }];
+  let r = null, errs = [], c;
+  while (!r && (c = current())) {
+    try {
+      const out = await gemini(c.m, c.k.key, contents);
+      r = JSON.parse(out); r.via = `Key ${c.i + 1} (${tail(c.k.key)}) · ${c.m}`;
+      history.push(contents.at(-1), {role:'model', parts:[{text:out}]});
+      usage.n[tail(c.k.key)] = (usage.n[tail(c.k.key)] || 0) + 1;
+    } catch (e) {
+      errs.push(`Key ${c.i + 1} ${c.m}: ${e.message}`);
+      const id = tail(c.k.key) + '|' + c.m;
+      if (e.status === 429) usage.ex[id] = e.daily ? Date.now() + 864e5 : Date.now() + 60e3; // hết lượt ngày → bỏ tới hôm sau; quá nhanh/phút → nghỉ 1 phút
+      else if ([400, 401, 403].includes(e.status) && !/model/i.test(e.message)) { c.k.status = 'bad'; c.k.msg = e.message; } // key hỏng
+      else usage.ex[id] = Date.now() + 60e3; // lỗi khác (model không chạy, JSON hỏng...) → tạm bỏ qua 1 phút
+    }
+  }
+  saveUsage(); showStatus();
+  if (!r) try {
+    const vi = /[ăâđêôơưàáảãạèéẻẽẹìíỉĩịòóỏõọùúủũụỳýỷỹỵ]/i.test(text) || !/[぀-ヿ一-龯]/.test(text);
+    const tr = await gtx(text, vi ? 'ja' : 'vi');
+    r = { to: vi ? 'ja' : 'vi', translation: tr, back: vi ? await gtx(tr, 'vi') : '', via: 'Google Translate (dự phòng)' };
+  } catch (e) { errs.push('Google Translate: ' + e.message); }
+  if (r) { render(text, r); if (typeof fromMic !== 'string') $('inp').value = ''; }
+  else render(text, {to:'vi', translation:'(lỗi dịch) ' + errs.join(' | ')});
+  $('go').disabled = false; $('go').textContent = 'Dịch';
+}
+$('chk').onclick = checkKeys;
+$('keys').addEventListener('change', checkKeys);
+$('model').addEventListener('change', checkKeys);
+setInterval(showStatus, 30e3); // cập nhật khi hết thời gian nghỉ / qua ngày mới
+checkKeys();
+$('go').onclick = () => go();
+
+// Đọc tiếng Nhật cho khách nghe (giọng có sẵn của Windows/Chrome)
+function speak(text) {
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP'; u.rate = 0.95;
+  const v = speechSynthesis.getVoices().find(v => v.lang === 'ja-JP'); if (v) u.voice = v;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+
+// Nghe qua micro (Web Speech API của Chrome/Edge, miễn phí). Bấm lần nữa = nói xong.
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const LABEL = { 'ja-JP': ['micJa', '🎤 Khách nói (Nhật)'], 'vi-VN': ['micVi', '🎤 Tôi nói (Việt)'] };
+let rec = null, curLang = null, sess = null;
+function stopMic() {
+  if (!curLang) return;
+  const lang = curLang; curLang = null; rec.stop();
+  $(LABEL[lang][0]).textContent = LABEL[lang][1]; $('interim').textContent = '';
+}
+function toggleMic(lang) {
+  if (!SR) return alert('Trình duyệt không hỗ trợ nhận giọng nói. Hãy mở file bằng Chrome hoặc Edge.');
+  speechSynthesis.speak(new SpeechSynthesisUtterance('')); // iPhone: mở khoá giọng đọc bằng thao tác bấm
+  const was = curLang;
+  if (was) { const old = sess; stopMic(); setTimeout(() => { const t = old.buf.trim(); if (t) go(t); }, 400); } // ponytail: chờ kết quả cuối rồi dịch cả lượt nói 1 lần
+  if (was === lang) return;
+  speechSynthesis.cancel(); curLang = lang; const my = sess = { buf: '' };
+  $(LABEL[lang][0]).textContent = '⏹ Nói xong';
+  rec = new SR(); rec.lang = lang; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) my.buf += t + ' '; else interim += t;
+    }
+    if (curLang === lang && sess === my) $('interim').textContent = '🎧 ' + my.buf + interim;
+  };
+  rec.onerror = e => { if (e.error === 'not-allowed') { stopMic(); alert('Chưa cho phép micro'); } };
+  const r = rec; r.onend = () => { if (sess === my && curLang === lang) r.start(); }; // Chrome tự ngắt khi im lặng → bật lại
+  rec.start(); $('interim').textContent = '🎧 đang nghe...';
+}
+$('micJa').onclick = () => toggleMic('ja-JP');
+$('micVi').onclick = () => toggleMic('vi-VN');
+$('inp').onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) go(); };
+$('clr').onclick = () => { history = []; $('log').innerHTML = ''; };
+</script>
+</body>
