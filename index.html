@@ -36,6 +36,13 @@ button.sm{padding:2px 8px;font-size:12px;background:#888;margin-left:6px}
 <div id="keyStatus" style="font-size:13px;margin-top:6px"></div>
 <label>Model (để "auto" là app tự tìm các model Flash-Lite miễn phí; hết lượt thì sang model sau, cuối cùng dùng Google Translate)</label>
 <input id="model" value="auto">
+<label>Bộ thu giọng nói</label>
+<select id="engine" style="width:100%;font:inherit;padding:6px;border:1px solid #ccc;border-radius:6px">
+<option value="gemini">Gemini nghe trực tiếp (chính xác hơn, chống ồn tốt hơn, cần key)</option>
+<option value="browser">Nhận dạng của trình duyệt (dự phòng, không tốn lượt)</option>
+</select>
+<label>Độ nhạy micro khi nghe khách: <b id="sensV"></b> (cao = bắt cả tiếng nói nhỏ/xa; thấp = bỏ qua tiếng ồn)</label>
+<input id="sens" type="range" min="1" max="10" value="6">
 <label>Thuật ngữ cố định (mỗi dòng: tiếng Nhật = tiếng Việt)</label>
 <textarea id="gloss" rows="5">型枠 = ván khuôn
 図面 = bản vẽ
@@ -48,12 +55,13 @@ button.sm{padding:2px 8px;font-size:12px;background:#888;margin-left:6px}
 <textarea id="inp" rows="3" placeholder="Gõ tiếng Việt (→ Nhật) hoặc dán tiếng Nhật (→ Việt)"></textarea>
 <div id="bar"><button id="go">Dịch</button><button id="micJa" style="background:#c33">🎧 Nghe khách: TẮT</button><button id="micVi" style="background:#36c">🎤 Tôi nói</button><button id="clr" style="background:#888">Xoá hội thoại</button></div>
 <div id="interim" style="color:#888;font-size:14px;margin-top:6px;min-height:20px"></div>
+<div style="height:6px;background:#e5e5e5;border-radius:3px;margin-top:6px;overflow:hidden"><div id="lvl" style="height:100%;width:0;background:#2a6;transition:width .08s"></div></div>
 <div id="dbg" style="color:#aaa;font-size:11px;margin-top:2px"></div>
 
 <script>
 const $ = id => document.getElementById(id);
 const store = { get(k){ try{return localStorage.getItem(k)}catch{return null} }, set(k,v){ try{localStorage.setItem(k,v)}catch{} } };
-for (const k of ['keys','model','gloss']) { const v = store.get((k==='model'?'pd3_':'pd_')+k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set((k==='model'?'pd3_':'pd_')+k, $(k).value)); }
+for (const k of ['keys','model','gloss','engine','sens']) { const v = store.get((k==='model'?'pd3_':'pd_')+k); if (v) $(k).value = v; $(k).addEventListener('change', () => store.set((k==='model'?'pd3_':'pd_')+k, $(k).value)); }
 if (!$('keys').value && store.get('pd_key')) $('keys').value = store.get('pd_key'); // key cũ của bản trước
 if (!$('keys').value.trim()) $('cfg').open = true;
 
@@ -65,9 +73,10 @@ const SYS = () => `Bạn là phiên dịch viên Việt–Nhật cho một kỹ 
 - Dùng ngữ cảnh các lượt trước để giữ mạch hội thoại.
 - Đầu vào thường là văn bản nhận dạng giọng nói nên có thể sai từ đồng âm, thiếu dấu câu: hãy suy ra ý đúng theo ngữ cảnh rồi mới dịch.
 - Bản tiếng Nhật sẽ được đọc to cho khách nghe: viết câu nói tự nhiên, ngắn gọn, không dùng ký hiệu hay ngoặc.
+- Nếu đầu vào là ÂM THANH: nghe và ghi lại nguyên văn lời nói vào "heard" (đúng ngôn ngữ gốc, có dấu câu; dựa vào thuật ngữ và ngữ cảnh để nghe đúng từ chuyên ngành), rồi dịch "heard" theo quy tắc trên. Nếu không có lời nói rõ ràng (chỉ tiếng ồn, tiếng ho, tiếng máy...) thì trả "heard":"" và "translation":"".
 - Thuật ngữ bắt buộc:
 ${$('gloss').value}
-Trả về JSON: {"to":"ja" hoặc "vi","translation":"...","back":"...","note":"..."}`;
+Trả về JSON: {"heard":"...","to":"ja" hoặc "vi","translation":"...","back":"...","note":"..."}`;
 
 function render(src, r) {
   const d = document.createElement('div');
@@ -163,36 +172,46 @@ function showStatus() {
     : '⚪ Chưa có key dùng được → đang dùng Google Translate';
 }
 
-async function translate(fromMic) {
-  const text = (typeof fromMic === 'string' ? fromMic : $('inp').value).trim();
-  if (!text) return;
+async function translate(input) {
+  const audio = input && typeof input === 'object' ? input : null;
+  const text = audio ? '' : (typeof input === 'string' ? input : $('inp').value).trim();
+  if (!audio && !text) return;
   freshUsage();
   $('go').disabled = true; $('go').textContent = 'Đang dịch...';
-  const contents = [...history.slice(-20), { role:'user', parts:[{text}] }];
+  const userMsg = audio
+    ? { role:'user', parts:[{ inlineData:{ mimeType:'audio/wav', data:audio.b64 } }, { text: audio.lang === 'ja' ? '(Âm thanh: khách hàng nói tiếng Nhật)' : '(Âm thanh: tôi nói tiếng Việt)' }] }
+    : { role:'user', parts:[{text}] };
+  const contents = [...history.slice(-20), userMsg];
   let r = null, errs = [], c;
   while (!r && (c = current())) {
     try {
       const out = await gemini(c.m, c.k.key, contents);
       r = JSON.parse(out); r.via = `Key ${c.i + 1} (${tail(c.k.key)}) · ${c.m}`;
-      history.push(contents.at(-1), {role:'model', parts:[{text:out}]});
       usage.n[tail(c.k.key)] = (usage.n[tail(c.k.key)] || 0) + 1;
+      // lịch sử chỉ giữ chữ (không giữ âm thanh) cho nhẹ
+      history.push(audio ? { role:'user', parts:[{text: r.heard || ''}] } : userMsg, {role:'model', parts:[{text:out}]});
     } catch (e) {
       errs.push(`Key ${c.i + 1} ${c.m}: ${e.message}`);
       const id = tail(c.k.key) + '|' + c.m;
       if (e.status === 429) usage.ex[id] = e.daily ? Date.now() + 864e5 : Date.now() + 60e3; // hết lượt ngày → bỏ tới hôm sau; quá nhanh/phút → nghỉ 1 phút
-      else if ([400, 401, 403].includes(e.status) && !/model/i.test(e.message)) { c.k.status = 'bad'; c.k.msg = e.message; } // key hỏng
+      else if ([400, 401, 403].includes(e.status) && !/model|audio|inline|mime/i.test(e.message)) { c.k.status = 'bad'; c.k.msg = e.message; } // key hỏng
       else usage.ex[id] = Date.now() + 60e3; // lỗi khác (model không chạy, JSON hỏng...) → tạm bỏ qua 1 phút
     }
   }
   saveUsage(); showStatus();
-  if (!r) try {
+  if (!r && !audio) try {
     const vi = /[ăâđêôơưàáảãạèéẻẽẹìíỉĩịòóỏõọùúủũụỳýỷỹỵ]/i.test(text) || !/[぀-ヿ一-龯]/.test(text);
     const tr = await gtx(text, vi ? 'ja' : 'vi');
     r = { to: vi ? 'ja' : 'vi', translation: tr, back: vi ? await gtx(tr, 'vi') : '', via: 'Google Translate (dự phòng)' };
   } catch (e) { errs.push('Google Translate: ' + e.message); }
-  if (r) { render(text, r); if (typeof fromMic !== 'string') $('inp').value = ''; }
-  else render(text, {to:'vi', translation:'(lỗi dịch) ' + errs.join(' | ')});
   $('go').disabled = false; $('go').textContent = 'Dịch';
+  if (audio) {
+    if (!r) { render('(âm thanh)', {to:'vi', translation:'(không dịch được) ' + errs.join(' | ')}); switchToBrowser(); return; }
+    if (!r.heard?.trim() || !r.translation?.trim()) { dbg('đoạn vừa thu không có lời nói rõ → bỏ qua'); return; }
+    render(r.heard, r); return;
+  }
+  if (r) { render(text, r); if (input === undefined) $('inp').value = ''; }
+  else render(text, {to:'vi', translation:'(lỗi dịch) ' + errs.join(' | ')});
 }
 $('chk').onclick = checkKeys;
 $('keys').addEventListener('change', checkKeys);
@@ -202,24 +221,107 @@ checkKeys();
 $('go').onclick = () => go();
 
 // ===== Giọng nói =====
-// Chế độ: nghe khách (tiếng Nhật) bật liên tục, dịch ngay từng câu.
+// Nghe khách (tiếng Nhật) bật liên tục, khách ngừng nói là dịch ngay.
 // Bấm "Tôi nói" → tạm dừng nghe khách, thu tiếng Việt; bấm lần nữa → dịch sang tiếng Nhật, đọc to, rồi tự nghe khách lại.
+// Bộ thu "gemini": app tự thu âm (micro có khử ồn/khử vọng), tự cắt câu theo khoảng lặng, gửi âm thanh cho Gemini nghe + dịch.
+// Bộ thu "browser": nhận dạng giọng nói có sẵn của trình duyệt (dự phòng khi không có key / hết lượt).
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 function dbg(m) { $('dbg').textContent = 'mic: ' + m + ' (' + new Date().toLocaleTimeString() + ')'; }
-// iPhone: giọng đọc phải được "mở khoá" bằng một lần bấm. Chỉ làm 1 lần và chờ xong rồi mới bật micro,
-// vì trên iPhone đang phát âm thanh thì micro không thu được.
+$('sensV').textContent = $('sens').value; $('sens').oninput = () => $('sensV').textContent = $('sens').value;
+
+let jaOn = false, viSess = null, speaking = false, engine = null;
+const useGemini = () => $('engine').value === 'gemini' && !!current();
+
+// iPhone: giọng đọc phải "mở khoá" bằng 1 lần bấm; chờ xong mới bật micro
 let ttsUnlocked = false;
 function unlockTTS() {
   if (ttsUnlocked) return Promise.resolve();
   ttsUnlocked = true;
   return new Promise(res => { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; u.onend = u.onerror = res; speechSynthesis.speak(u); setTimeout(res, 800); });
 }
-let rec = null, jaOn = false, viSess = null, speaking = false;
 
+// ---------- Bộ thu Gemini (tự thu âm + tự cắt câu) ----------
+let ac = null, stream = null, mode = null, seg = null, pre = [], noise = 0.004, silentMs = 0;
+const PAUSE_MS = 900, MIN_VOICE_MS = 350, MAX_SEG_MS = 30000;
+
+async function openMic() {
+  if (ac) return;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 } });
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  if (ac.state === 'suspended') await ac.resume();
+  const src = ac.createMediaStreamSource(stream);
+  const proc = ac.createScriptProcessor(4096, 1, 1); // ponytail: ScriptProcessor cũ nhưng chạy được cả iPhone; đổi sang AudioWorklet nếu bị giật
+  src.connect(proc); proc.connect(ac.destination); // đầu ra toàn số 0, không phát ra loa
+  proc.onaudioprocess = e => onChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
+  dbg('🎙 micro đang thu (Gemini nghe)');
+}
+function closeMic() { // iPhone: phải nhả micro thì giọng đọc mới ra loa ngoài to rõ
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ac) ac.close().catch(() => {});
+  ac = stream = null; seg = null; pre = []; $('lvl').style.width = '0';
+}
+
+function onChunk(buf) {
+  const ms = buf.length / ac.sampleRate * 1000;
+  let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+  const rms = Math.sqrt(sum / buf.length);
+  $('lvl').style.width = Math.min(100, rms * 800) + '%';
+  if (speaking || !mode) { seg = null; pre = []; return; }
+  if (mode === 'vi') { viSess.chunks.push(buf); return; }
+  // mode 'ja': tự phát hiện có người nói (ngưỡng thích nghi theo tiếng ồn nền)
+  const k = 6 - (+$('sens').value) * 0.45;              // độ nhạy 10 → ngưỡng 1.5× nền, 1 → 5.5× nền
+  const loud = rms > Math.max(noise * k, 0.003);
+  if (!seg) {
+    if (!loud) noise = noise * 0.95 + rms * 0.05;
+    pre.push(buf); if (pre.length > 4) pre.shift();     // giữ ~0,3s trước đó để không mất đầu câu
+    if (loud) { seg = { chunks: [...pre], ms: 0, voiced: 0 }; pre = []; silentMs = 0; $('interim').textContent = '🎧 Khách đang nói…'; }
+  } else {
+    seg.chunks.push(buf); seg.ms += ms;
+    if (loud) { silentMs = 0; seg.voiced += ms; } else silentMs += ms;
+    if (silentMs > PAUSE_MS || seg.ms > MAX_SEG_MS) {
+      const s = seg; seg = null; $('interim').textContent = '🎧 Đang chờ khách nói…';
+      if (s.voiced >= MIN_VOICE_MS) sendAudio(s.chunks, 'ja');
+    }
+  }
+}
+
+function sendAudio(chunks, lang) {
+  if (!chunks.length) return Promise.resolve();
+  const sr = ac ? ac.sampleRate : 48000;
+  let n = 0; for (const c of chunks) n += c.length;
+  const all = new Float32Array(n); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  // hạ xuống 16 kHz mono 16-bit WAV (đủ cho giọng nói, nhẹ)
+  const ratio = sr / 16000, len = Math.floor(n / ratio), pcm = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(n, Math.floor((i + 1) * ratio)); let s = 0;
+    for (let j = a; j < b; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, s / Math.max(1, b - a))); pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2), dv = new DataView(buf);
+  const w = (p, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(p + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, 16000, true);
+  dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, 'data'); dv.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  const bytes = new Uint8Array(buf); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  dbg(`gửi ${(len / 16000).toFixed(1)}s âm thanh cho Gemini`);
+  return go({ b64: btoa(bin), lang });
+}
+
+function switchToBrowser() { // Gemini hết lượt/lỗi → chuyển sang nhận dạng của trình duyệt
+  if (engine !== 'gemini') return;
+  dbg('Gemini không dùng được → chuyển sang nhận dạng của trình duyệt');
+  closeMic(); mode = null; engine = null; resumeJa();
+}
+
+// ---------- Bộ thu trình duyệt (dự phòng) ----------
+let rec = null;
 function startRec(lang, onFinal, prefix, autoMs) {
   stopRec();
   const r = rec = new SR(); r.lang = lang; r.continuous = true; r.interimResults = true; r.tmp = '';
   let timer;
+  const lg = m => { if (rec === r || m.startsWith('lỗi')) dbg(lang + ': ' + m); };
   r.onresult = e => {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -227,7 +329,7 @@ function startRec(lang, onFinal, prefix, autoMs) {
       if (e.results[i].isFinal) onFinal(t); else interim += t;
     }
     r.tmp = interim; clearTimeout(timer);
-    // iPhone/Safari thường không bao giờ "chốt" câu → im lặng autoMs ms thì tự chốt và dịch
+    // iPhone/Safari thường không "chốt" câu → im lặng autoMs ms thì tự chốt
     if (autoMs && interim.trim()) timer = setTimeout(() => {
       if (rec !== r || !r.tmp.trim()) return;
       const t = r.tmp; rec = null; try { r.abort(); } catch {}
@@ -236,22 +338,32 @@ function startRec(lang, onFinal, prefix, autoMs) {
     if (rec === r) $('interim').textContent = prefix + (interim || '…');
   };
   r.onerror = e => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói. Vào Cài đặt iPhone → Safari → Micro, và Cài đặt → Quyền riêng tư → Nhận dạng giọng nói.'); }
+    lg('lỗi ' + e.error);
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { jaOn = false; stopRec(); ui(); alert('Chưa cho phép micro / nhận dạng giọng nói. iPhone: Cài đặt → Cài đặt chung → Bàn phím → bật Đọc chính tả; Quyền riêng tư → Nhận dạng giọng nói → bật Safari.'); }
     else if (e.error !== 'no-speech' && e.error !== 'aborted' && rec === r) $('interim').textContent = '⚠ Lỗi nhận giọng nói: ' + e.error;
-    dbg(lang + ': lỗi ' + e.error);
   };
-  const lg = m => { if (rec === r || m.startsWith('lỗi')) dbg(lang + ': ' + m); };
-  r.onstart = () => lg('đã bật'); r.onaudiostart = () => lg('🎙 micro đang thu'); r.onspeechstart = () => lg('🗣 nghe thấy tiếng nói');
-  r.onend = () => { lg('ngắt → bật lại'); if (rec === r) setTimeout(() => { if (rec === r) try { r.start(); } catch (e) { dbg('không bật lại được: ' + e.message); } }, 250); }; // trình duyệt tự ngắt khi im lặng → bật lại
+  r.onstart = () => lg('đã bật (nhận dạng của trình duyệt)'); r.onspeechstart = () => lg('🗣 nghe thấy tiếng nói');
+  r.onend = () => { if (rec === r) setTimeout(() => { if (rec === r) try { r.start(); } catch {} }, 250); };
   try { r.start(); } catch (e) { $('interim').textContent = '⚠ Không bật được micro: ' + e.message; return; }
   $('interim').textContent = prefix + '…';
 }
-function stopRec() { if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} } $('interim').textContent = ''; }
+function stopRec() { if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} } }
 
-function resumeJa() { // nghe khách lại nếu đang bật và không bận
-  if (jaOn && !speaking && !viSess) startRec('ja-JP', t => { if (t.trim()) go(t); }, '🎧 Khách: ', 1200);
+// ---------- Điều khiển chung ----------
+async function resumeJa() { // nghe khách lại nếu đang bật và không bận
   ui();
+  if (!jaOn || speaking || viSess) return;
+  if (!engine) engine = useGemini() ? 'gemini' : 'browser';
+  if (engine === 'gemini') {
+    try { await openMic(); mode = 'ja'; $('interim').textContent = '🎧 Đang chờ khách nói…'; }
+    catch (e) { dbg('không mở được micro: ' + e.message); $('interim').textContent = '⚠ Micro chưa bật — bấm lại nút Nghe khách'; jaOn = false; ui(); }
+  } else {
+    if (!SR) { $('interim').textContent = '⚠ Trình duyệt không có nhận dạng giọng nói và Gemini chưa dùng được'; return; }
+    if (!rec) startRec('ja-JP', t => { if (t.trim()) go(t); }, '🎧 Khách: ', 1200);
+  }
 }
+function pauseAll() { mode = null; stopRec(); closeMic(); $('interim').textContent = ''; }
+
 function ui() {
   $('micJa').textContent = jaOn ? (viSess || speaking ? '🎧 Nghe khách: tạm dừng' : '🎧 Nghe khách: BẬT') : '🎧 Nghe khách: TẮT';
   $('micJa').style.background = jaOn ? '#2a6' : '#c33';
@@ -259,37 +371,40 @@ function ui() {
   $('micVi').style.background = viSess ? '#e80' : '#36c';
 }
 
-// Đọc tiếng Nhật cho khách nghe; trong lúc đọc tắt micro để không tự nghe lại chính nó
+// Đọc tiếng Nhật cho khách nghe; trong lúc đọc nhả micro (không tự nghe lại + iPhone mới ra loa to)
 function speak(text) {
   const u = new SpeechSynthesisUtterance(text); u.lang = 'ja-JP'; u.rate = 0.95;
   const v = speechSynthesis.getVoices().find(v => v.lang === 'ja-JP'); if (v) u.voice = v;
-  speaking = true; if (!viSess) stopRec(); ui();
-  u.onend = u.onerror = () => { speaking = false; setTimeout(resumeJa, 400); }; // chờ iPhone chuyển loa → micro
+  speaking = true; if (!viSess) pauseAll(); ui();
+  u.onend = u.onerror = () => { speaking = false; setTimeout(resumeJa, 400); };
   speechSynthesis.cancel(); speechSynthesis.speak(u);
 }
 
-function needSR() { if (!SR) { alert('Trình duyệt không hỗ trợ nhận giọng nói. Máy tính: dùng Chrome/Edge. iPhone: dùng Safari.'); return false; } return true; }
 $('micJa').onclick = async () => {
-  if (!needSR()) return;
   const unlock = unlockTTS();
-  jaOn = !jaOn; ui();
-  if (jaOn) { await unlock; resumeJa(); } else { if (!viSess) stopRec(); ui(); }
+  jaOn = !jaOn; engine = null; ui();
+  if (jaOn) { await unlock; resumeJa(); } else if (!viSess) pauseAll();
 };
 $('micVi').onclick = async () => {
-  if (!needSR()) return;
   const unlock = unlockTTS();
   if (!viSess) { // bắt đầu nói
     speechSynthesis.cancel(); speaking = false;
-    const s = viSess = { buf: '' };
-    stopRec(); ui(); await unlock;
+    const s = viSess = { chunks: [], buf: '' };
+    pauseAll(); ui(); await unlock;
     if (viSess !== s) return;
-    startRec('vi-VN', t => { s.buf += t + ' '; }, '🎤 Tôi: ');
-    ui();
+    s.engine = useGemini() ? 'gemini' : 'browser';
+    if (s.engine === 'gemini') {
+      try { await openMic(); mode = 'vi'; $('interim').textContent = '🎤 Đang thu tiếng Việt… bấm "Nói xong" khi xong'; }
+      catch (e) { viSess = null; ui(); alert('Không mở được micro: ' + e.message); }
+    } else if (SR) startRec('vi-VN', t => { s.buf += t + ' '; }, '🎤 Tôi: ');
+    else { viSess = null; ui(); alert('Không có bộ nhận giọng nói nào dùng được'); }
   } else { // nói xong → dịch
     const s = viSess; viSess = null;
-    const t = (s.buf + (rec ? rec.tmp : '')).trim(); // gồm cả phần chưa chốt (iPhone hay không chốt)
-    stopRec(); ui();
-    (t ? go(t) : Promise.resolve()).then(resumeJa);
+    let job;
+    if (s.engine === 'gemini') { mode = null; job = sendAudio(s.chunks, 'vi'); }
+    else { const t = (s.buf + (rec ? rec.tmp : '')).trim(); job = t ? go(t) : Promise.resolve(); }
+    pauseAll(); ui(); $('interim').textContent = '⏳ Đang dịch…';
+    job.then(() => { if (!speaking) resumeJa(); });
   }
 };
 $('inp').onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) go(); };
